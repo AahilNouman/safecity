@@ -1384,12 +1384,20 @@
                 <span id="map-movement-status-text">STANDBY</span>
               </div>
             </div>
+
+            <!-- Exact GPS Pin Refresh Button (Bottom-Right) -->
+            <div class="absolute bottom-3 right-3 z-[1000]">
+              <button type="button" id="walk-locate-me-btn" onclick="refreshWalkExactPin({ silent: false, preserveManual: false })" class="px-3 py-1.5 rounded-xl bg-plum-950/95 hover:bg-plum-800 backdrop-blur-md text-rose-200 hover:text-white border border-plum-700 text-xs font-semibold flex items-center gap-1.5 shadow-lg transition cursor-pointer" title="Fetch your exact live GPS pin location">
+                <i data-lucide="crosshair" class="w-3.5 h-3.5 text-rose-300"></i>
+                <span id="walk-locate-me-text">Fetch Exact Pin</span>
+              </button>
+            </div>
           </div>
 
           <!-- Bottom Map Status Bar -->
           <div class="px-4 py-3 bg-plum-950 border-t border-plum-800 flex items-center justify-between text-xs text-ivory-300 font-mono">
             <div id="map-gps-lock-accuracy">
-              GPS Satellite Lock: ±15m accuracy
+              GPS Lock: Locating exact pin...
             </div>
             <div id="map-trail-points-count">
               Live Trail: 0 waypoint fixes
@@ -5138,6 +5146,10 @@
       anchorCoords: null,        // Reference coordinates for anti-jitter filtering
       currentCoords: null,       // Latest known position [lat, lng]
       accuracy: 15,
+      usingFallbackCoords: false,
+      hasGpsLock: false,
+      manualPinSet: false,
+      gpsWatchFallbackActive: false,
       watchId: null,
       waypointCount: 0,
       breadcrumbs: []
@@ -5452,10 +5464,16 @@
       virtualWalkState.waypointCount = 0;
       virtualWalkState.breadcrumbs = [];
 
-      if (virtualWalkState.currentCoords) {
+      if (virtualWalkState.currentCoords && !virtualWalkState.usingFallbackCoords) {
         virtualWalkState.anchorCoords = [...virtualWalkState.currentCoords];
         virtualWalkState.breadcrumbs = [[...virtualWalkState.currentCoords]];
         renderVirtualWalkMarker(virtualWalkState.currentCoords);
+      } else {
+        // Keep anchorCoords clear until live GPS resolves so fallback-to-real jump doesn't inflate distance
+        virtualWalkState.anchorCoords = null;
+        virtualWalkState.breadcrumbs = [];
+        if (virtualWalkState.currentCoords) renderVirtualWalkMarker(virtualWalkState.currentCoords);
+        refreshWalkExactPin({ silent: true, preserveManual: true });
       }
 
       // 4. Update UI immediately to 00:00 and active states
@@ -5571,7 +5589,146 @@
       console.log('[SafeCity Escort Telemetry]', msg);
     }
 
-    function startVirtualWalkGpsWatch() {
+    function setWalkGpsStatusText(text) {
+      const accEl = document.getElementById('map-gps-lock-accuracy');
+      if (accEl) accEl.textContent = text;
+    }
+
+    function applyWalkGpsCoordinates(lat, lng, acc, options = {}) {
+      const cleanLat = Number(Number(lat).toFixed(6));
+      const cleanLng = Number(Number(lng).toFixed(6));
+      const cleanAcc = Math.max(1, Math.round(acc || 15));
+      const coords = [cleanLat, cleanLng];
+      const wasUsingFallback = virtualWalkState.usingFallbackCoords || !virtualWalkState.anchorCoords;
+
+      virtualWalkState.accuracy = cleanAcc;
+      virtualWalkState.currentCoords = coords;
+      virtualWalkState.usingFallbackCoords = false;
+      virtualWalkState.hasGpsLock = true;
+      virtualWalkState.manualPinSet = false;
+      appState.userCoords = [...coords];
+
+      if (!virtualWalkState.active || wasUsingFallback) {
+        virtualWalkState.anchorCoords = [...coords];
+        if (virtualWalkState.active && virtualWalkState.breadcrumbs.length === 0) {
+          virtualWalkState.breadcrumbs = [[...coords]];
+        }
+      }
+
+      setWalkGpsStatusText(`GPS Exact Pin: ±${cleanAcc}m accuracy`);
+      renderVirtualWalkMarker(coords);
+
+      if (walkLeafletMap && options.centerMap !== false) {
+        const targetZoom = options.zoom || Math.max(walkLeafletMap.getZoom() || 16, 17);
+        walkLeafletMap.setView(coords, targetZoom);
+      }
+      updateWalkTelemetryUI();
+    }
+
+    async function acquireNativeOrBrowserGps(preferHighAccuracy) {
+      // Try native Capacitor Geolocation first if running inside Android/iOS wrapper
+      const capGeo = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation;
+      if (capGeo && typeof capGeo.getCurrentPosition === 'function') {
+        try {
+          if (typeof capGeo.requestPermissions === 'function') {
+            await capGeo.requestPermissions().catch(() => null);
+          }
+          const capPos = await capGeo.getCurrentPosition({
+            enableHighAccuracy: preferHighAccuracy,
+            timeout: preferHighAccuracy ? 9000 : 12000,
+            maximumAge: 0
+          });
+          if (capPos && capPos.coords) return capPos;
+        } catch (capErr) {
+          console.warn('Capacitor Geolocation fallback to browser:', capErr);
+        }
+      }
+
+      return new Promise((resolve, reject) => {
+        if (!navigator.geolocation) {
+          reject({ code: 0, message: 'Geolocation not supported' });
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          resolve,
+          reject,
+          {
+            enableHighAccuracy: preferHighAccuracy,
+            maximumAge: preferHighAccuracy ? 0 : 15000,
+            timeout: preferHighAccuracy ? 10000 : 12000
+          }
+        );
+      });
+    }
+
+    async function refreshWalkExactPin(opts = {}) {
+      const silent = Boolean(opts.silent);
+      const preserveManual = Boolean(opts.preserveManual);
+
+      if (preserveManual && virtualWalkState.manualPinSet && virtualWalkState.currentCoords) {
+        renderVirtualWalkMarker(virtualWalkState.currentCoords);
+        if (walkLeafletMap) walkLeafletMap.setView(virtualWalkState.currentCoords, Math.max(walkLeafletMap.getZoom() || 16, 16));
+        return;
+      }
+
+      const btn = document.getElementById('walk-locate-me-btn');
+      const btnText = document.getElementById('walk-locate-me-text');
+      if (btn) btn.disabled = true;
+      if (btnText) btnText.textContent = 'Locating...';
+      setWalkGpsStatusText('GPS Lock: Fetching exact pin...');
+
+      try {
+        let pos;
+        try {
+          // Stage 1: High-accuracy GPS satellite / OS precise location
+          pos = await acquireNativeOrBrowserGps(true);
+        } catch (highAccErr) {
+          // Stage 2: If permission not denied (code !== 1), retry with Wi-Fi / network location
+          if (highAccErr && highAccErr.code === 1) throw highAccErr;
+          setWalkGpsStatusText('GPS Lock: Retrying Wi-Fi/Network fix...');
+          pos = await acquireNativeOrBrowserGps(false);
+        }
+
+        applyWalkGpsCoordinates(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          pos.coords.accuracy,
+          { centerMap: true, zoom: 17 }
+        );
+        if (!silent) {
+          showToast(`Exact GPS pin locked (±${Math.round(pos.coords.accuracy || 15)}m accuracy).`, 'success');
+        }
+      } catch (err) {
+        console.warn('Walk GPS acquisition error:', err);
+        const denied = err && err.code === 1;
+        if (!virtualWalkState.currentCoords) {
+          const provisional = appState.userCoords || BENGALURU_CENTER;
+          virtualWalkState.currentCoords = [...provisional];
+          virtualWalkState.anchorCoords = [...provisional];
+          virtualWalkState.usingFallbackCoords = true;
+          renderVirtualWalkMarker(provisional);
+          if (walkLeafletMap) walkLeafletMap.setView(provisional, 15);
+        }
+        setWalkGpsStatusText(
+          denied
+            ? 'GPS Permission Denied — tap map or drag pin'
+            : 'GPS Unavailable — tap Fetch Exact Pin or click map'
+        );
+        if (!silent) {
+          showToast(
+            denied
+              ? 'Location permission blocked. Allow browser/device GPS or tap on the map to place your exact pin.'
+              : 'Could not lock live GPS yet. Move near a window or tap on the map to set your exact pin.',
+            'warning'
+          );
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+        if (btnText) btnText.textContent = 'Fetch Exact Pin';
+      }
+    }
+
+    function startVirtualWalkGpsWatch(useHighAccuracy = true) {
       if (!navigator.geolocation) return;
 
       if (virtualWalkState.watchId !== null) {
@@ -5579,25 +5736,45 @@
         virtualWalkState.watchId = null;
       }
 
+      virtualWalkState.gpsWatchFallbackActive = !useHighAccuracy;
+
       virtualWalkState.watchId = navigator.geolocation.watchPosition(
         (pos) => {
           if (!virtualWalkState.active) return;
 
-          const lat = Number(pos.coords.latitude.toFixed(5));
-          const lng = Number(pos.coords.longitude.toFixed(5));
-          const acc = Math.round(pos.coords.accuracy || 15);
-          virtualWalkState.accuracy = acc;
-          virtualWalkState.currentCoords = [lat, lng];
+          const lat = Number(pos.coords.latitude.toFixed(6));
+          const lng = Number(pos.coords.longitude.toFixed(6));
+          const acc = Math.max(1, Math.round(pos.coords.accuracy || 15));
 
-          // Map footer accuracy display
-          const accEl = document.getElementById('map-gps-lock-accuracy');
-          if (accEl) accEl.textContent = `GPS Satellite Lock: ±${acc}m accuracy`;
-
-          if (!virtualWalkState.anchorCoords) {
-            virtualWalkState.anchorCoords = [lat, lng];
-            renderVirtualWalkMarker([lat, lng]);
+          // Ignore noisy low-accuracy readings (> 250m) if we already hold a tight GPS fix
+          if (virtualWalkState.hasGpsLock && !virtualWalkState.usingFallbackCoords && virtualWalkState.accuracy <= 40 && acc > 250) {
             return;
           }
+
+          virtualWalkState.accuracy = acc;
+          virtualWalkState.currentCoords = [lat, lng];
+          appState.userCoords = [lat, lng];
+
+          setWalkGpsStatusText(`GPS Exact Pin: ±${acc}m accuracy`);
+
+          if (!virtualWalkState.anchorCoords || virtualWalkState.usingFallbackCoords) {
+            virtualWalkState.usingFallbackCoords = false;
+            virtualWalkState.hasGpsLock = true;
+            virtualWalkState.manualPinSet = false;
+            virtualWalkState.anchorCoords = [lat, lng];
+            if (virtualWalkState.breadcrumbs.length === 0) {
+              virtualWalkState.breadcrumbs = [[lat, lng]];
+            }
+            renderVirtualWalkMarker([lat, lng]);
+            if (walkLeafletMap) {
+              walkLeafletMap.setView([lat, lng], Math.max(walkLeafletMap.getZoom() || 16, 17));
+            }
+            updateWalkTelemetryUI();
+            return;
+          }
+
+          virtualWalkState.hasGpsLock = true;
+          virtualWalkState.usingFallbackCoords = false;
 
           // Anti-Jitter threshold: must move >= 20m (or accuracy) from anchor to be moving
           const dist = calcDistanceMeters(
@@ -5636,8 +5813,21 @@
         },
         (err) => {
           console.warn('Virtual walk GPS watch warning:', err);
+          if (err && err.code === 1) {
+            setWalkGpsStatusText('GPS Permission Denied — allow location or tap map');
+            return;
+          }
+          // Fall back from high-accuracy GPS to Wi-Fi/Network watch when timeout/unavailable
+          if (useHighAccuracy && virtualWalkState.active) {
+            setWalkGpsStatusText('GPS Lock: Switching to Wi-Fi/Network location...');
+            startVirtualWalkGpsWatch(false);
+          }
         },
-        { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
+        {
+          enableHighAccuracy: useHighAccuracy,
+          maximumAge: useHighAccuracy ? 2000 : 10000,
+          timeout: useHighAccuracy ? 10000 : 15000
+        }
       );
     }
 
@@ -5646,6 +5836,23 @@
         navigator.geolocation.clearWatch(virtualWalkState.watchId);
         virtualWalkState.watchId = null;
       }
+      virtualWalkState.gpsWatchFallbackActive = false;
+    }
+
+    function buildWalkMarkerPopupHtml(coords) {
+      const sourceLabel = virtualWalkState.manualPinSet
+        ? 'Manual Exact Pin Set'
+        : (virtualWalkState.usingFallbackCoords ? 'Fallback Location (Tap Fetch Exact Pin)' : 'Live Citizen Escort Pin');
+      const accLabel = virtualWalkState.usingFallbackCoords
+        ? 'Awaiting GPS satellite/network lock'
+        : `Safe corridor radius active (±${virtualWalkState.accuracy}m)`;
+      return `
+        <div style="font-family:sans-serif;font-size:12px;color:#1C0D1E;line-height:1.4;">
+          <strong style="color:#B83A5D;">${sourceLabel}</strong><br>
+          <span style="font-size:11px;color:#5E574D;">${accLabel}</span><br>
+          <span style="font-family:monospace;font-size:10px;color:#46204A;">${coords[0].toFixed(5)}° N, ${coords[1].toFixed(5)}° E</span>
+        </div>
+      `;
     }
 
     function renderVirtualWalkMarker(coords) {
@@ -5669,21 +5876,30 @@
         popupAnchor: [0, -36]
       });
 
+      const popupHtml = buildWalkMarkerPopupHtml(coords);
+
       if (!walkCustomPinMarker) {
-        walkCustomPinMarker = L.marker(coords, { icon: escortIcon }).addTo(walkLeafletLayerGroup);
-        walkCustomPinMarker.bindPopup(`
-          <div style="font-family:sans-serif;font-size:12px;color:#1C0D1E;line-height:1.4;">
-            <strong style="color:#B83A5D;">Live Citizen Escort Active</strong><br>
-            <span style="font-size:11px;color:#5E574D;">Safe corridor radius active (±${virtualWalkState.accuracy}m)</span><br>
-            <span style="font-family:monospace;font-size:10px;color:#46204A;">${coords[0].toFixed(5)}° N, ${coords[1].toFixed(5)}° E</span>
-          </div>
-        `);
+        walkCustomPinMarker = L.marker(coords, { icon: escortIcon, draggable: true }).addTo(walkLeafletLayerGroup);
+        walkCustomPinMarker.bindPopup(popupHtml);
+        walkCustomPinMarker.on('dragend', (e) => {
+          const pos = e.target.getLatLng();
+          const pinCoords = [Number(pos.lat.toFixed(6)), Number(pos.lng.toFixed(6))];
+          virtualWalkState.currentCoords = pinCoords;
+          virtualWalkState.anchorCoords = [...pinCoords];
+          virtualWalkState.usingFallbackCoords = false;
+          virtualWalkState.manualPinSet = true;
+          appState.userCoords = [...pinCoords];
+          setWalkGpsStatusText(`Manual Pin: ${pinCoords[0].toFixed(5)}°, ${pinCoords[1].toFixed(5)}°`);
+          renderVirtualWalkMarker(pinCoords);
+          showToast('Escort pin moved to your exact spot.', 'success');
+        });
       } else {
         walkCustomPinMarker.setLatLng(coords);
+        walkCustomPinMarker.setPopupContent(popupHtml);
       }
 
       // Safe Corridor Circle (Translucent Rose/Plum boundary matching SafeCity theme)
-      const corridorRadius = 35;
+      const corridorRadius = Math.max(35, Math.min(virtualWalkState.accuracy || 35, 120));
       if (!walkCorridorCircle) {
         walkCorridorCircle = L.circle(coords, {
           radius: corridorRadius,
@@ -5730,12 +5946,16 @@
         walkLeafletLayerGroup = L.layerGroup().addTo(walkLeafletMap);
         attachMapResizeObserver('walk-buddy-map-wrapper', () => walkLeafletMap);
 
-        // Click to set pin
+        // Click to set exact pin manually
         walkLeafletMap.on('click', (e) => {
-          const lat = Number(e.latlng.lat.toFixed(5));
-          const lng = Number(e.latlng.lng.toFixed(5));
+          const lat = Number(e.latlng.lat.toFixed(6));
+          const lng = Number(e.latlng.lng.toFixed(6));
           virtualWalkState.currentCoords = [lat, lng];
           virtualWalkState.anchorCoords = [lat, lng];
+          virtualWalkState.usingFallbackCoords = false;
+          virtualWalkState.manualPinSet = true;
+          appState.userCoords = [lat, lng];
+          setWalkGpsStatusText(`Manual Pin: ${lat.toFixed(5)}°, ${lng.toFixed(5)}°`);
           renderVirtualWalkMarker([lat, lng]);
           showToast('Escort pin set to selected map location.', 'success');
         });
@@ -5743,42 +5963,26 @@
         walkLeafletMap.invalidateSize();
       }
 
-      // Initial GPS acquisition: Standby mode by default, strictly zero auto-start
-      if (virtualWalkState.currentCoords) {
+      // Always fetch fresh exact GPS when opening Walk With Me unless user locked a manual pin
+      if (virtualWalkState.manualPinSet && virtualWalkState.currentCoords) {
         renderVirtualWalkMarker(virtualWalkState.currentCoords);
-        walkLeafletMap.setView(virtualWalkState.currentCoords, 16);
-      } else if (navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const lat = Number(pos.coords.latitude.toFixed(5));
-            const lng = Number(pos.coords.longitude.toFixed(5));
-            const acc = Math.round(pos.coords.accuracy || 15);
-            virtualWalkState.accuracy = acc;
-            virtualWalkState.currentCoords = [lat, lng];
-            virtualWalkState.anchorCoords = [lat, lng];
-
-            const accEl = document.getElementById('map-gps-lock-accuracy');
-            if (accEl) accEl.textContent = `GPS Satellite Lock: ±${acc}m accuracy`;
-
-            renderVirtualWalkMarker([lat, lng]);
-            walkLeafletMap.setView([lat, lng], 16);
-          },
-          (err) => {
-            console.warn('GPS position error:', err);
-            const fallback = BENGALURU_CENTER;
-            virtualWalkState.currentCoords = fallback;
-            virtualWalkState.anchorCoords = fallback;
-            renderVirtualWalkMarker(fallback);
-            walkLeafletMap.setView(fallback, 15);
-          },
-          { enableHighAccuracy: true, timeout: 8000 }
-        );
+        walkLeafletMap.setView(virtualWalkState.currentCoords, Math.max(walkLeafletMap.getZoom() || 16, 16));
       } else {
-        const fallback = BENGALURU_CENTER;
-        virtualWalkState.currentCoords = fallback;
-        virtualWalkState.anchorCoords = fallback;
-        renderVirtualWalkMarker(fallback);
-        walkLeafletMap.setView(fallback, 15);
+        if (!virtualWalkState.currentCoords) {
+          const provisional = appState.userCoords || BENGALURU_CENTER;
+          virtualWalkState.currentCoords = [...provisional];
+          virtualWalkState.anchorCoords = [...provisional];
+          virtualWalkState.usingFallbackCoords = true;
+          renderVirtualWalkMarker(provisional);
+          walkLeafletMap.setView(provisional, 15);
+        } else {
+          renderVirtualWalkMarker(virtualWalkState.currentCoords);
+          walkLeafletMap.setView(virtualWalkState.currentCoords, Math.max(walkLeafletMap.getZoom() || 16, 16));
+        }
+
+        if (!virtualWalkState.active) {
+          refreshWalkExactPin({ silent: true, preserveManual: true });
+        }
       }
 
       updateWalkTelemetryUI();
