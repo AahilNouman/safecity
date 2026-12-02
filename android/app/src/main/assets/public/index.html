@@ -4199,13 +4199,13 @@
         sync_pending: false
       };
 
-      // Try backend POST with robust 8s timeout for mobile/cellular connections
+      // Try backend POST with robust 18s timeout for mobile/cellular & cold-start connections
       let serverConfirmed = false;
       let confirmedRecord = null;
       let errorMessage = 'Could not connect to central reporting database.';
       try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
+        const timeout = setTimeout(() => controller.abort(), 18000);
         const res = await fetch(`${API_BASE_URL}/api/incidents`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

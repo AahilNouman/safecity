@@ -67,7 +67,7 @@ if (!IS_TEST_ENV) {
         ssl: { rejectUnauthorized: false },
         max: 5,
         idleTimeoutMillis: 20000,
-        connectionTimeoutMillis: 8000
+        connectionTimeoutMillis: 15000
       });
     } else {
       pgPool = new Pool({
@@ -79,7 +79,7 @@ if (!IS_TEST_ENV) {
         ssl: { rejectUnauthorized: false },
         max: 5,
         idleTimeoutMillis: 20000,
-        connectionTimeoutMillis: 8000
+        connectionTimeoutMillis: 15000
       });
     }
     pgPool.on('error', (err) => {
@@ -213,9 +213,9 @@ async function insertIncident(record) {
         image_paths,
         image_urls
       ) VALUES (
-        $1, $2, $3, $4, $5,
-        ST_SetSRID(ST_MakePoint($5::double precision, $4::double precision), 4326)::geography,
-        $6, $7, $8, $9, $10, 'PENDING', $7, $11, $12, $13::jsonb, $14::jsonb
+        $1::varchar, $2::integer, $3::text, $4::numeric, $5::numeric,
+        ST_SetSRID(ST_MakePoint(($5::numeric)::double precision, ($4::numeric)::double precision), 4326)::geography,
+        $6::timestamptz, $7::varchar, $8::numeric, $9::numeric, $10::varchar, 'PENDING', $7::varchar, $11::text, $12::boolean, $13::jsonb, $14::jsonb
       )
       ON CONFLICT (public_report_id) DO UPDATE SET
         updated_at = NOW()
@@ -281,16 +281,16 @@ async function updateIncident(reportId, { status, category, severity, rejection_
     const sql = `
       UPDATE public.incidents
       SET
-        verification_status = COALESCE($2, verification_status),
-        final_category = COALESCE($3, final_category),
-        category_id = COALESCE($4, category_id),
-        severity_level = COALESCE($5, severity_level),
-        rejection_reason = CASE WHEN $6::text IS NOT NULL THEN $6 ELSE rejection_reason END,
-        reviewed_by = COALESCE($7, reviewed_by),
-        moderator_notes = COALESCE($8, moderator_notes),
-        verified_at = CASE WHEN $2 = 'VERIFIED' THEN COALESCE(verified_at, NOW()) ELSE verified_at END,
+        verification_status = COALESCE($2::varchar, verification_status),
+        final_category = COALESCE($3::varchar, final_category),
+        category_id = COALESCE($4::integer, category_id),
+        severity_level = COALESCE($5::varchar, severity_level),
+        rejection_reason = CASE WHEN $6::text IS NOT NULL THEN $6::text ELSE rejection_reason END,
+        reviewed_by = COALESCE($7::text, reviewed_by),
+        moderator_notes = COALESCE($8::text, moderator_notes),
+        verified_at = CASE WHEN $2::varchar = 'VERIFIED' THEN COALESCE(verified_at, NOW()) ELSE verified_at END,
         updated_at = NOW()
-      WHERE public_report_id = $1
+      WHERE public_report_id = $1::varchar
       RETURNING *
     `;
 
