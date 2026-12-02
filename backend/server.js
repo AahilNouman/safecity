@@ -1136,7 +1136,7 @@ app.get('/api/admin/database-stats', requireAdminAuth, async (req, res) => {
       technology: 'PostgreSQL / Supabase (with MySQL & In-Memory fallback)',
       provider: pgStore.isEnabled() ? 'Supabase PostgreSQL (PostGIS)' : (supabaseHelper.isConfigured ? 'Supabase' : (pool ? 'MySQL / Fallback Store' : 'In-Memory Store')),
       environment: process.env.NODE_ENV || 'development',
-      incidentTable: 'public.incidents',
+      incidentTable: pgStore.REPORTS_TABLE,
       attachmentStorage: 'Supabase Storage / Inline Evidence',
       total: 0,
       pending: 0,

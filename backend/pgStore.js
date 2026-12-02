@@ -1,60 +1,17 @@
 // backend/pgStore.js
-// Centralized Supabase PostgreSQL + PostGIS Persistent Data Layer for SafeCity
-// Ensures Vercel serverless instances and local Express servers share one authoritative database.
+// Clean, Dedicated Supabase PostgreSQL + PostGIS Storage for SafeCity Incident Reports
+// Shared across Vercel serverless instances and local server runs (table: public.safecity_reports).
 
 const { Pool } = require('pg');
 
 const IS_TEST_ENV = process.env.NODE_ENV === 'test';
-
-const CATEGORY_TO_ID = {
-  'Harassment': 1,
-  'Stalking': 2,
-  'Threat': 3,
-  'Unsafe Area': 4,
-  'Poor Lighting': 5,
-  'Suspicious Activity': 6,
-  'Other': 7
-};
-
-const ID_TO_CATEGORY = {
-  1: 'Harassment',
-  2: 'Stalking',
-  3: 'Threat',
-  4: 'Unsafe Area',
-  5: 'Poor Lighting',
-  6: 'Suspicious Activity',
-  7: 'Other'
-};
-
-function normalizeSeverityDb(sev) {
-  const s = String(sev || 'MEDIUM').trim().toUpperCase();
-  if (s === 'HIGH' || s === 'CRITICAL') return 'HIGH';
-  if (s === 'LOW') return 'LOW';
-  return 'MEDIUM';
-}
+const REPORTS_TABLE = 'public.safecity_reports';
 
 function normalizeSeverityDisplay(sev) {
-  const s = String(sev || 'MEDIUM').trim().toUpperCase();
-  if (s === 'HIGH') return 'High';
-  if (s === 'LOW') return 'Low';
+  const s = String(sev || 'Medium').trim().toLowerCase();
+  if (s === 'high' || s === 'critical') return 'High';
+  if (s === 'low') return 'Low';
   return 'Medium';
-}
-
-function severityToScore(sev) {
-  const s = normalizeSeverityDb(sev);
-  if (s === 'HIGH') return 0.85;
-  if (s === 'LOW') return 0.35;
-  return 0.60;
-}
-
-function resolveCategoryId(cat) {
-  if (!cat) return 7;
-  if (CATEGORY_TO_ID[cat]) return CATEGORY_TO_ID[cat];
-  const lower = String(cat).toLowerCase();
-  for (const [k, v] of Object.entries(CATEGORY_TO_ID)) {
-    if (k.toLowerCase() === lower) return v;
-  }
-  return 7;
 }
 
 let pgPool = null;
@@ -97,12 +54,6 @@ function isEnabled() {
 
 function mapPgRowToIncident(row) {
   if (!row) return null;
-  const cat =
-    row.final_category ||
-    row.category_name ||
-    ID_TO_CATEGORY[row.category_id] ||
-    row.ai_category ||
-    'Harassment';
 
   let imagePaths = [];
   if (Array.isArray(row.image_paths)) {
@@ -120,15 +71,15 @@ function mapPgRowToIncident(row) {
 
   return {
     id: row.id,
-    report_id: row.public_report_id,
-    category: cat,
-    severity: normalizeSeverityDisplay(row.severity_level),
+    report_id: row.report_id,
+    category: row.category || 'Harassment',
+    severity: normalizeSeverityDisplay(row.severity),
     latitude: parseFloat(row.latitude),
     longitude: parseFloat(row.longitude),
     location_name: row.location_name || 'Bengaluru Street Pin',
     description: row.description,
     incident_time: row.incident_time ? new Date(row.incident_time).toISOString() : new Date(row.created_at).toISOString(),
-    status: String(row.verification_status || 'PENDING').toUpperCase(),
+    status: String(row.status || 'PENDING').toUpperCase(),
     rejection_reason: row.rejection_reason || null,
     reviewed_by: row.reviewed_by || null,
     moderator_notes: row.moderator_notes || null,
@@ -147,33 +98,32 @@ async function fetchIncidents({ status, category, severity, limit = 200 } = {}) 
     const params = [];
 
     if (status && status.toUpperCase() === 'ALL') {
-      // No status filter
+      // Return all statuses
     } else if (status) {
       params.push(status.toUpperCase());
-      conditions.push(`i.verification_status = $${params.length}`);
+      conditions.push(`status = $${params.length}::varchar`);
     } else {
-      conditions.push(`i.verification_status IN ('VERIFIED', 'PENDING')`);
+      conditions.push(`status IN ('VERIFIED', 'PENDING')`);
     }
 
     if (category && category !== 'ALL') {
       params.push(category);
-      conditions.push(`COALESCE(i.final_category, c.name, i.ai_category) = $${params.length}`);
+      conditions.push(`category = $${params.length}::varchar`);
     }
 
     if (severity && severity !== 'ALL') {
-      params.push(normalizeSeverityDb(severity));
-      conditions.push(`i.severity_level = $${params.length}`);
+      params.push(normalizeSeverityDisplay(severity));
+      conditions.push(`severity = $${params.length}::varchar`);
     }
 
     params.push(limit);
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const sql = `
-      SELECT i.*, c.name AS category_name
-      FROM public.incidents i
-      LEFT JOIN public.incident_categories c ON i.category_id = c.id
+      SELECT *
+      FROM ${REPORTS_TABLE}
       ${whereClause}
-      ORDER BY COALESCE(i.created_at, i.incident_time) DESC, i.id DESC
-      LIMIT $${params.length}
+      ORDER BY created_at DESC, id DESC
+      LIMIT $${params.length}::integer
     `;
     const res = await pgPool.query(sql, params);
     return res.rows.map(mapPgRowToIncident);
@@ -186,54 +136,55 @@ async function fetchIncidents({ status, category, severity, limit = 200 } = {}) 
 async function insertIncident(record) {
   if (!isEnabled()) return null;
   try {
-    const categoryId = resolveCategoryId(record.category);
-    const sevLevel = normalizeSeverityDb(record.severity);
-    const sevScore = severityToScore(record.severity);
+    const safeSev = normalizeSeverityDisplay(record.severity);
     const incTime = record.incident_time ? new Date(record.incident_time).toISOString() : new Date().toISOString();
     const imgPathsJson = JSON.stringify(Array.isArray(record.image_paths) ? record.image_paths : []);
     const imgUrlsJson = JSON.stringify(Array.isArray(record.image_urls) ? record.image_urls : []);
 
     const sql = `
-      INSERT INTO public.incidents (
-        public_report_id,
-        category_id,
+      INSERT INTO ${REPORTS_TABLE} (
+        report_id,
+        category,
+        severity,
         description,
         latitude,
         longitude,
         location,
-        incident_time,
-        ai_category,
-        ai_confidence,
-        severity_score,
-        severity_level,
-        verification_status,
-        final_category,
         location_name,
+        incident_time,
+        status,
         is_anonymous,
         image_paths,
         image_urls
       ) VALUES (
-        $1::varchar, $2::integer, $3::text, $4::numeric, $5::numeric,
-        ST_SetSRID(ST_MakePoint(($5::numeric)::double precision, ($4::numeric)::double precision), 4326)::geography,
-        $6::timestamptz, $7::varchar, $8::numeric, $9::numeric, $10::varchar, 'PENDING', $7::varchar, $11::text, $12::boolean, $13::jsonb, $14::jsonb
+        $1::varchar,
+        $2::varchar,
+        $3::varchar,
+        $4::text,
+        $5::numeric,
+        $6::numeric,
+        ST_SetSRID(ST_MakePoint(($6::numeric)::double precision, ($5::numeric)::double precision), 4326)::geography,
+        $7::text,
+        $8::timestamptz,
+        'PENDING',
+        $9::boolean,
+        $10::jsonb,
+        $11::jsonb
       )
-      ON CONFLICT (public_report_id) DO UPDATE SET
+      ON CONFLICT (report_id) DO UPDATE SET
         updated_at = NOW()
       RETURNING *
     `;
 
     const params = [
       record.report_id,
-      categoryId,
+      record.category,
+      safeSev,
       record.description,
       record.latitude,
       record.longitude,
-      incTime,
-      record.category,
-      0.92,
-      sevScore,
-      sevLevel,
       record.location_name || 'Bengaluru Street Pin',
+      incTime,
       record.is_anonymous !== 0 && record.is_anonymous !== false,
       imgPathsJson,
       imgUrlsJson
@@ -241,7 +192,7 @@ async function insertIncident(record) {
 
     const res = await pgPool.query(sql, params);
     if (res.rows && res.rows[0]) {
-      return mapPgRowToIncident({ ...res.rows[0], category_name: record.category });
+      return mapPgRowToIncident(res.rows[0]);
     }
     return null;
   } catch (err) {
@@ -253,14 +204,10 @@ async function insertIncident(record) {
 async function findByReportId(reportId) {
   if (!isEnabled()) return null;
   try {
-    const sql = `
-      SELECT i.*, c.name AS category_name
-      FROM public.incidents i
-      LEFT JOIN public.incident_categories c ON i.category_id = c.id
-      WHERE i.public_report_id = $1
-      LIMIT 1
-    `;
-    const res = await pgPool.query(sql, [reportId]);
+    const res = await pgPool.query(
+      `SELECT * FROM ${REPORTS_TABLE} WHERE report_id = $1::varchar LIMIT 1`,
+      [reportId]
+    );
     if (res.rows && res.rows[0]) {
       return mapPgRowToIncident(res.rows[0]);
     }
@@ -275,22 +222,20 @@ async function updateIncident(reportId, { status, category, severity, rejection_
   if (!isEnabled()) return null;
   try {
     const cleanStatus = status ? status.toUpperCase() : null;
-    const cleanCategoryId = category ? resolveCategoryId(category) : null;
-    const cleanSev = severity ? normalizeSeverityDb(severity) : null;
+    const cleanSev = severity ? normalizeSeverityDisplay(severity) : null;
 
     const sql = `
-      UPDATE public.incidents
+      UPDATE ${REPORTS_TABLE}
       SET
-        verification_status = COALESCE($2::varchar, verification_status),
-        final_category = COALESCE($3::varchar, final_category),
-        category_id = COALESCE($4::integer, category_id),
-        severity_level = COALESCE($5::varchar, severity_level),
-        rejection_reason = CASE WHEN $6::text IS NOT NULL THEN $6::text ELSE rejection_reason END,
-        reviewed_by = COALESCE($7::text, reviewed_by),
-        moderator_notes = COALESCE($8::text, moderator_notes),
+        status = COALESCE($2::varchar, status),
+        category = COALESCE($3::varchar, category),
+        severity = COALESCE($4::varchar, severity),
+        rejection_reason = CASE WHEN $5::text IS NOT NULL THEN $5::text ELSE rejection_reason END,
+        reviewed_by = COALESCE($6::text, reviewed_by),
+        moderator_notes = COALESCE($7::text, moderator_notes),
         verified_at = CASE WHEN $2::varchar = 'VERIFIED' THEN COALESCE(verified_at, NOW()) ELSE verified_at END,
         updated_at = NOW()
-      WHERE public_report_id = $1::varchar
+      WHERE report_id = $1::varchar
       RETURNING *
     `;
 
@@ -298,7 +243,6 @@ async function updateIncident(reportId, { status, category, severity, rejection_
       reportId,
       cleanStatus,
       category || null,
-      cleanCategoryId,
       cleanSev,
       rejection_reason !== undefined ? rejection_reason : null,
       reviewed_by || null,
@@ -319,7 +263,7 @@ async function getStats() {
   if (!isEnabled()) return null;
   try {
     const res = await pgPool.query(
-      `SELECT verification_status AS status, COUNT(*) AS count FROM public.incidents GROUP BY verification_status`
+      `SELECT status, COUNT(*) AS count FROM ${REPORTS_TABLE} GROUP BY status`
     );
     let total = 0, pending = 0, verified = 0, rejected = 0;
     for (const row of res.rows) {
@@ -339,7 +283,7 @@ async function getStats() {
 async function healthCheck() {
   if (!isEnabled()) return false;
   try {
-    await pgPool.query('SELECT 1');
+    await pgPool.query(`SELECT 1 FROM ${REPORTS_TABLE} LIMIT 1`);
     return true;
   } catch (err) {
     return false;
@@ -347,6 +291,7 @@ async function healthCheck() {
 }
 
 module.exports = {
+  REPORTS_TABLE,
   isEnabled,
   fetchIncidents,
   insertIncident,
