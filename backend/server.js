@@ -6,6 +6,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const pool = require('./db');
 const supabaseHelper = require('./supabase');
+const pgStore = require('./pgStore');
 
 const app = express();
 
@@ -479,13 +480,19 @@ app.get('/api/incidents/stream', (req, res) => {
 app.get('/api/incidents', async (req, res) => {
   const { status, category, severity } = req.query;
 
-  // Attempt 1: Fetch from Supabase cloud database
+  // Attempt 1: Fetch from Supabase REST client
   const supabaseRows = await supabaseHelper.fetchIncidentsFromSupabase({ status, category, severity });
   if (supabaseRows !== null) {
     return res.json({ success: true, incidents: supabaseRows, source: 'supabase' });
   }
 
-  // Attempt 2: MySQL Database
+  // Attempt 2: Fetch from shared Supabase PostgreSQL (Pooler)
+  const pgRows = await pgStore.fetchIncidents({ status, category, severity });
+  if (pgRows !== null) {
+    return res.json({ success: true, incidents: pgRows, source: 'supabase-postgres' });
+  }
+
+  // Attempt 3: MySQL Database
   try {
     let sql = 'SELECT * FROM incidents WHERE 1=1';
     const params = [];
@@ -510,7 +517,7 @@ app.get('/api/incidents', async (req, res) => {
     const [rows] = await pool.query(sql, params);
     return res.json({ success: true, incidents: rows, source: 'mysql' });
   } catch (err) {
-    // Attempt 3: In-memory store fallback
+    // Attempt 4: In-memory store fallback
     let filtered = MEMORY_INCIDENTS.filter(i => {
       const matchStatus = (!status) ? (i.status === 'VERIFIED' || i.status === 'PENDING') : (status.toUpperCase() === 'ALL' ? true : i.status === status.toUpperCase());
       const matchCat = (!category || category === 'ALL') ? true : i.category === category;
@@ -523,18 +530,24 @@ app.get('/api/incidents', async (req, res) => {
 
 // Dedicated Admin Incidents Endpoint (Protected: fetches all incidents including PENDING for moderators)
 app.get('/api/admin/incidents', requireAdminAuth, async (req, res) => {
-  // Attempt 1: Supabase
+  // Attempt 1: Supabase REST
   const supabaseRows = await supabaseHelper.fetchIncidentsFromSupabase({ status: 'ALL' });
   if (supabaseRows !== null) {
     return res.json({ success: true, incidents: supabaseRows, source: 'supabase' });
   }
 
-  // Attempt 2: MySQL
+  // Attempt 2: Shared Supabase PostgreSQL (Pooler)
+  const pgRows = await pgStore.fetchIncidents({ status: 'ALL' });
+  if (pgRows !== null) {
+    return res.json({ success: true, incidents: pgRows, source: 'supabase-postgres' });
+  }
+
+  // Attempt 3: MySQL
   try {
     const [rows] = await pool.query('SELECT * FROM incidents ORDER BY incident_time DESC');
     return res.json({ success: true, incidents: rows, source: 'mysql' });
   } catch (err) {
-    // Attempt 3: Memory
+    // Attempt 4: Memory
     return res.json({ success: true, incidents: MEMORY_INCIDENTS, fallback: true, source: 'memory' });
   }
 });
@@ -558,12 +571,15 @@ app.post('/api/incidents/upload-evidence', async (req, res) => {
 // Signed evidence URL for moderators
 app.get('/api/admin/incidents/:reportId/evidence-urls', requireAdminAuth, async (req, res) => {
   const { reportId } = req.params;
-  const item = MEMORY_INCIDENTS.find(i => i.report_id === reportId);
+  const pgItem = await pgStore.findByReportId(reportId);
+  const item = pgItem || MEMORY_INCIDENTS.find(i => i.report_id === reportId);
   const paths = item?.image_paths || [];
+  const storedUrls = item?.image_urls || [];
   const urls = [];
-  for (const p of paths) {
-    const signed = await supabaseHelper.getSignedEvidenceUrl(p);
-    urls.push(signed || p);
+  for (let idx = 0; idx < Math.max(paths.length, storedUrls.length); idx++) {
+    const p = paths[idx];
+    const signed = p ? await supabaseHelper.getSignedEvidenceUrl(p) : null;
+    urls.push(signed || storedUrls[idx] || p);
   }
   return res.json({ success: true, reportId, evidenceUrls: urls });
 });
@@ -619,10 +635,13 @@ app.post('/api/incidents', async (req, res) => {
     created_at: new Date().toISOString()
   };
 
-  // Attempt 1: Persist to Supabase
+  // Attempt 1: Persist to Supabase REST
   const supabaseResult = await supabaseHelper.insertIncidentToSupabase(record);
 
-  // Attempt 2: Persist to MySQL
+  // Attempt 2: Persist to Shared Supabase PostgreSQL (Pooler)
+  const pgResult = await pgStore.insertIncident(record);
+
+  // Attempt 3: Persist to MySQL
   try {
     const [result] = await pool.query(
       `INSERT INTO incidents (report_id, category, description, latitude, longitude, location_name, severity, incident_time, status, is_anonymous)
@@ -631,24 +650,27 @@ app.post('/api/incidents', async (req, res) => {
     );
     record.id = result.insertId;
   } catch (mysqlErr) {
-    record.id = record.id || MEMORY_INCIDENTS.length + 1;
+    record.id = pgResult?.id || record.id || MEMORY_INCIDENTS.length + 1;
   }
+
+  const persisted = supabaseResult || pgResult || record;
 
   // Always update in-memory cache
   const existingIdx = MEMORY_INCIDENTS.findIndex(i => i.report_id === report_id);
   if (existingIdx >= 0) {
-    MEMORY_INCIDENTS[existingIdx] = { ...MEMORY_INCIDENTS[existingIdx], ...record };
+    MEMORY_INCIDENTS[existingIdx] = { ...MEMORY_INCIDENTS[existingIdx], ...persisted };
   } else {
-    MEMORY_INCIDENTS.unshift(record);
+    MEMORY_INCIDENTS.unshift(persisted);
   }
   savePersistedIncidents(MEMORY_INCIDENTS);
-  broadcastIncidentEvent('INSERT', supabaseResult || record);
+  broadcastIncidentEvent('INSERT', persisted);
 
   return res.status(201).json({
     success: true,
-    incident: supabaseResult || record,
+    incident: persisted,
     report_id,
     status: 'PENDING',
+    source: supabaseResult ? 'supabase' : (pgResult ? 'supabase-postgres' : 'memory'),
     message: 'Incident report submitted successfully for moderator verification.'
   });
 });
@@ -657,10 +679,16 @@ app.post('/api/incidents', async (req, res) => {
 app.get('/api/incidents/track/:reportId', async (req, res) => {
   const { reportId } = req.params;
 
-  // Supabase check
+  // Supabase REST check
   const supabaseItem = await supabaseHelper.findIncidentByTrackingIdInSupabase(reportId);
   if (supabaseItem) {
     return res.json({ success: true, report: supabaseItem });
+  }
+
+  // Shared Supabase PostgreSQL check
+  const pgItem = await pgStore.findByReportId(reportId);
+  if (pgItem) {
+    return res.json({ success: true, report: pgItem });
   }
 
   // MySQL check
@@ -711,10 +739,15 @@ app.post('/api/routes/analyze', async (req, res) => {
     let incidents = MEMORY_INCIDENTS.filter(i => i.status === 'VERIFIED');
     let havens = MEMORY_SAFE_HAVENS;
 
+    const pgVerified = await pgStore.fetchIncidents({ status: 'VERIFIED' });
+    if (pgVerified && pgVerified.length) {
+      incidents = pgVerified;
+    }
+
     try {
       const [dbInc] = await pool.query('SELECT * FROM incidents WHERE status = "VERIFIED"');
       const [dbHav] = await pool.query('SELECT * FROM safe_havens WHERE is_open_24x7 = TRUE');
-      if (dbInc && dbInc.length) incidents = dbInc;
+      if (!pgVerified && dbInc && dbInc.length) incidents = dbInc;
       if (dbHav && dbHav.length) havens = dbHav;
     } catch (e) {
       // Use fallback
@@ -1069,6 +1102,7 @@ app.get('/api/health', (req, res) => {
 
 // Diagnostics endpoint
 app.get('/api/diagnostics', async (req, res) => {
+  const pgOk = await pgStore.healthCheck();
   res.json({
     success: true,
     service: 'SafeCity Civic API',
@@ -1079,6 +1113,10 @@ app.get('/api/diagnostics', async (req, res) => {
       supabase: {
         configured: supabaseHelper.isConfigured,
         connected: !!supabaseHelper.supabaseClient
+      },
+      postgresql: {
+        enabled: pgStore.isEnabled(),
+        connected: pgOk
       },
       mysql: {
         connected: pool ? true : false
@@ -1096,10 +1134,10 @@ app.get('/api/admin/database-stats', requireAdminAuth, async (req, res) => {
   try {
     let stats = {
       technology: 'PostgreSQL / Supabase (with MySQL & In-Memory fallback)',
-      provider: supabaseHelper.isConfigured ? 'Supabase' : (pool ? 'MySQL / Fallback Store' : 'In-Memory Store'),
+      provider: pgStore.isEnabled() ? 'Supabase PostgreSQL (PostGIS)' : (supabaseHelper.isConfigured ? 'Supabase' : (pool ? 'MySQL / Fallback Store' : 'In-Memory Store')),
       environment: process.env.NODE_ENV || 'development',
-      incidentTable: 'incident_reports',
-      attachmentStorage: 'Supabase Storage (bucket: incident-evidence)',
+      incidentTable: 'public.incidents',
+      attachmentStorage: 'Supabase Storage / Inline Evidence',
       total: 0,
       pending: 0,
       verified: 0,
@@ -1119,6 +1157,16 @@ app.get('/api/admin/database-stats', requireAdminAuth, async (req, res) => {
         stats.source = 'supabase';
         return res.json({ success: true, stats });
       }
+    }
+
+    const pgStats = await pgStore.getStats();
+    if (pgStats) {
+      stats.total = pgStats.total;
+      stats.pending = pgStats.pending;
+      stats.verified = pgStats.verified;
+      stats.rejected = pgStats.rejected;
+      stats.source = 'supabase-postgres';
+      return res.json({ success: true, stats });
     }
 
     try {
@@ -1167,7 +1215,7 @@ app.post('/api/admin/login', async (req, res) => {
 });
 
 app.patch('/api/admin/incidents/:reportId', requireAdminAuth, async (req, res) => {
-  const { status, category, severity, rejection_reason, moderator_notes } = req.body;
+  const { status, category, severity, rejection_reason, moderator_notes, reviewed_by } = req.body;
   const { reportId } = req.params;
 
   // Verify that the incident actually exists
@@ -1180,19 +1228,34 @@ app.patch('/api/admin/incidents/:reportId', requireAdminAuth, async (req, res) =
   } catch (e) {}
 
   const supabaseFound = await supabaseHelper.findIncidentByTrackingIdInSupabase(reportId);
+  const pgFound = await pgStore.findByReportId(reportId);
 
-  if (!memItem && !dbItemFound && !supabaseFound) {
+  if (!memItem && !dbItemFound && !supabaseFound && !pgFound) {
     return res.status(404).json({ success: false, error: 'Incident report not found.' });
   }
 
-  // Update Supabase
+  // Update Supabase REST
   if (supabaseFound || supabaseHelper.isConfigured) {
     await supabaseHelper.updateIncidentStatusInSupabase(reportId, {
       status,
       category,
       severity,
       rejection_reason,
-      moderator_notes
+      moderator_notes,
+      reviewed_by
+    });
+  }
+
+  // Update Shared Supabase PostgreSQL (Pooler)
+  let pgUpdated = null;
+  if (pgFound || pgStore.isEnabled()) {
+    pgUpdated = await pgStore.updateIncident(reportId, {
+      status,
+      category,
+      severity,
+      rejection_reason,
+      moderator_notes,
+      reviewed_by: reviewed_by || 'Bengaluru Safety Command Moderator'
     });
   }
 
@@ -1217,13 +1280,15 @@ app.patch('/api/admin/incidents/:reportId', requireAdminAuth, async (req, res) =
     if (rejection_reason !== undefined) memItem.rejection_reason = rejection_reason;
   }
   savePersistedIncidents(MEMORY_INCIDENTS);
-  broadcastIncidentEvent('UPDATE', memItem || { report_id: reportId, status: (status || 'VERIFIED').toUpperCase() });
+  const updatedRecord = pgUpdated || memItem || { report_id: reportId, status: (status || 'VERIFIED').toUpperCase() };
+  broadcastIncidentEvent('UPDATE', updatedRecord);
 
   return res.json({
     success: true,
     reportId,
-    status: (status || memItem?.status || 'VERIFIED').toUpperCase(),
-    category: category || memItem?.category
+    incident: updatedRecord,
+    status: (status || updatedRecord.status || 'VERIFIED').toUpperCase(),
+    category: category || updatedRecord.category
   });
 });
 
